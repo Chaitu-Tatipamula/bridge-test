@@ -1,0 +1,97 @@
+name: Deploy to Google Cloud (Simple)
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      SERVICE_NAME: blockx-bridge
+      REGION: us-central1
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: '20'
+        cache: 'yarn'
+
+    - name: Install dependencies
+      run: yarn install
+
+    - name: Build
+      run: |
+        yarn build
+
+    - name: Validate GCP Project ID
+      run: |
+        if [ -z "${{ secrets.GCP_PROJECT_ID }}" ]; then
+          echo "❌ GCP_PROJECT_ID secret is not set!"
+          echo "Please add GCP_PROJECT_ID to your repository secrets"
+          exit 1
+        fi
+        echo "✅ Using GCP Project: ${{ secrets.GCP_PROJECT_ID }}"
+
+    - name: Setup Google Cloud CLI
+      uses: google-github-actions/setup-gcloud@v2
+      with:
+        project_id: ${{ secrets.GCP_PROJECT_ID }}
+
+    - name: Authenticate to Google Cloud
+      uses: google-github-actions/auth@v2
+      with:
+        credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+    - name: Configure Docker for Container Registry
+      run: |
+        gcloud auth configure-docker gcr.io
+
+    - name: Build and push Docker image
+      run: |
+        docker build -t gcr.io/${{ secrets.GCP_PROJECT_ID }}/blockx-bridge:${{ github.sha }} .
+        docker push gcr.io/${{ secrets.GCP_PROJECT_ID }}/blockx-bridge:${{ github.sha }}
+        docker tag gcr.io/${{ secrets.GCP_PROJECT_ID }}/blockx-bridge:${{ github.sha }} gcr.io/${{ secrets.GCP_PROJECT_ID }}/blockx-bridge:latest
+        docker push gcr.io/${{ secrets.GCP_PROJECT_ID }}/blockx-bridge:latest
+
+    - name: Deploy to Cloud Run
+      run: |
+        gcloud run deploy ${{ env.SERVICE_NAME }} \
+          --image gcr.io/${{ secrets.GCP_PROJECT_ID }}/blockx-bridge:${{ github.sha }} \
+          --platform managed \
+          --region ${{ env.REGION }} \
+          --allow-unauthenticated \
+          --port 8080 \
+          --memory 512Mi \
+          --cpu 1 \
+          --max-instances 10 \
+          --set-env-vars NODE_ENV=production
+
+    - name: Get service URL
+      id: service-url
+      run: |
+        echo "url=$(gcloud run services describe ${{ env.SERVICE_NAME }} --platform managed --region ${{ env.REGION }} --format 'value(status.url)')" >> $GITHUB_OUTPUT
+
+    - name: Comment on PR
+      if: github.event_name == 'pull_request'
+      uses: actions/github-script@v7
+      with:
+        script: |
+          github.rest.issues.createComment({
+            issue_number: context.issue.number,
+            owner: context.repo.owner,
+            repo: context.repo.repo,
+            body: `🚀 **Deployment successful!**\n\nYour app has been deployed to: ${{ steps.service-url.outputs.url }}\n\nDeployed commit: \`${{ github.sha }}\``
+          })
+
+    - name: Deployment Summary
+      run: |
+        echo "🎉 Deployment completed successfully!"
+        echo "Service URL: ${{ steps.service-url.outputs.url }}"
+        echo "Image: gcr.io/${{ secrets.GCP_PROJECT_ID }}/blockx-bridge:${{ github.sha }}"
